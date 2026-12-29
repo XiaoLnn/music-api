@@ -674,9 +674,9 @@ function musicRequest(action, params, signal) {
     kuwo: ['kuwo.cn', 'www.kuwo.cn', 'm.kuwo.cn', 'h5app.kuwo.cn', 'h5.kuwo.cn', 'kwsing.kuwo.cn'],
   }
   function parseShare(input, preferred = 'netease') {
-    const raw = String(input || '').trim()
+    const raw = String(input || '').trim().replace(/&amp;/gi, '&').replace(/^(?=(?:y\.qq\.com|music\.163\.com)\/)/i,'https://')
     if (numberId.test(raw) && platforms.includes(preferred)) return { source: preferred, id: raw }
-    const match = raw.match(/https?:\/\/[^\s<>"'，。；【】（）]+/i)
+    const match = raw.match(/https?:\/\/[^\s<>"'，。；【】（）《》「」”]+/i)
     if (!match) throw new MusicError('请粘贴歌单链接或输入数字 ID')
     let u
     try {
@@ -692,11 +692,11 @@ function musicRequest(action, params, signal) {
     u.protocol = 'https:'
     const path = u.pathname + u.hash.split('?')[0]
     const hash = new URLSearchParams(u.hash.slice(u.hash.indexOf('?') + 1))
-    if (/\/(?:song|songDetail|songinfo|play_detail|singer|album|artist)(?:[\/.?]|$)/i.test(path))
+    if (/\/(?:song|songDetail|songinfo|singer|album|artist)(?:[\/.?]|$)/i.test(path))
       throw new MusicError('这是单曲、专辑或歌手链接，请使用歌单分享链接')
     const names =
       source === 'qq'
-        ? ['disstid', 'dissid', 'tid', 'id']
+        ? ['disstid', 'dissid', 'dissId', 'disstId', 'playlistId', 'tid', 'id']
         : source === 'kuwo'
           ? ['pid', 'playlistId', 'id']
           : ['id', 'playlistId']
@@ -743,17 +743,17 @@ function musicRequest(action, params, signal) {
         total = p.trackCount || p.trackIds?.length
         // Preserve the original order when the platform only populated the first page.
         const ids = (p.trackIds || [])
-          .map((t) => Number(t.id))
+          .map((t) => Number(t.id ?? t))
           .filter(Number.isSafeInteger)
-          .slice(0, 2000)
-        const byId = new Map(rows.map((t) => [t.id, t]))
+          .slice(0, 5000)
+        const byId = new Map(rows.map((t) => [Number(t.id), t]))
         if (ids.length > rows.length) {
           const missing = ids.filter((id) => !byId.has(id))
           const tasks = []
           for (let i = 0; i < missing.length; i += 100) tasks.push(missing.slice(i, i + 100))
           await batches(tasks, async (chunk) => {
             const data = await net('song/detail', { ids: JSON.stringify(chunk) })
-            for (const row of data.songs || []) byId.set(row.id, row)
+            for (const row of data.songs || []) byId.set(Number(row.id), row)
           })
           rows = ids.map((id) => byId.get(id)).filter(Boolean)
         }
@@ -768,12 +768,29 @@ function musicRequest(action, params, signal) {
             'https://i.y.qq.com/qzone-music/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg',
             params,
             QQ,
-          )
+          ).catch(() => null)
         )?.cdlist?.[0]
       if (p) {
         rows = p.songlist || []
         total = p.songnum
         name = p.dissname
+      }
+      if (!rows.length || Number(total) > rows.length) {
+        const getPage = async (offset) => (await musicu([{
+          module: 'music.srfDissInfo.aiDissInfo', method: 'uniform_get_Dissinfo',
+          param: { disstid: Number(id), song_begin: offset, song_num: 100, onlysonglist: 0, tag: 1 }
+        }]))[0]
+        const first = await getPage(0).catch(() => null)
+        if (first?.songlist?.length) {
+          name ||= first.dirinfo?.title
+          total = Number(first.dirinfo?.songnum || total || first.songlist.length)
+          const parts = [first.songlist]
+          const count = Math.min(50, Math.ceil(total / 100))
+          await batches(Array.from({length: count - 1}, (_, i) => i + 1), async i => {
+            parts[i] = (await getPage(i * 100))?.songlist || []
+          })
+          rows = [...parts.flat(), ...rows]
+        }
       }
     } else {
       const page = (pn) =>
@@ -819,7 +836,7 @@ function musicRequest(action, params, signal) {
   async function batches(items, fn) {
     for (let i = 0; i < items.length; i += 4) await Promise.allSettled(items.slice(i, i + 4).map(fn))
   }
-  async function chart(source, tab) {
+  async function chart(source, tab, page) {
     const index = ['hot', 'new', 'rising'].indexOf(tab)
     if (index < 0) throw new MusicError('榜单不存在')
     if (source === 'qq') {
@@ -827,12 +844,12 @@ function musicRequest(action, params, signal) {
         {
           module: 'musicToplist.ToplistInfoServer',
           method: 'GetDetail',
-          param: { topid: [26, 27, 62][index], offset: 0, num: 50 },
+          param: { topid: [26, 27, 62][index], offset: (page - 1) * 50, num: 50 },
         },
       ])
       const list = tracks('qq', data?.songInfoList)
       if (!list.length) throw Error('Empty chart')
-      return { tracks: list, name: clean(data.data?.title || 'QQ 音乐榜') }
+      return { tracks: list, more: data.songInfoList.length >= 50, name: clean(data.data?.title || 'QQ 音乐榜') }
     }
     if (source === 'kuwo') {
       const data = await requestJSON(
@@ -855,7 +872,7 @@ function musicRequest(action, params, signal) {
       return { tracks: list, name: clean(data.title) }
     }
     const p = await playlist('netease', ['3778678', '3779629', '19723756'][index])
-    return { tracks: p.tracks.slice(0, 60), name: p.name }
+    return { tracks: p.tracks, name: p.name }
   }
   async function dispatch(p) {
     try {
@@ -919,8 +936,11 @@ function musicRequest(action, params, signal) {
         const tab = p.get('tab') || 'hot'
         if (!['hot', 'new', 'rising'].includes(tab)) throw new MusicError('榜单不存在')
         const saved = localSection('chart', source, tab)
-        const live = await (source === 'kugou' ? kgChart(tab) : chart(source, tab)).catch(() => null)
+        const page = Number(p.get('page') || 1)
+        if (!Number.isInteger(page) || page < 1 || page > 50) throw new MusicError('页码错误')
+        const live = await (source === 'kugou' ? kgChart(tab, page) : chart(source, tab, page)).catch(() => null)
         if (live?.tracks?.length) return live
+        if (page > 1) return { tracks: [], more: false }
         if (saved) return saved
         throw new MusicError('当前榜单没有可用曲目，请切换榜单')
       }
@@ -1026,7 +1046,7 @@ function musicRequest(action, params, signal) {
     const url = new URL('https://api.luosu.top/api/' + name + '/')
     url.search = new URLSearchParams(params)
     const r = await fetch(url, {
-      ...(typeof window === 'undefined' ? {} : { cache: 'no-store' }),
+      cache: 'no-store',
       signal: deadline(timeout),
       redirect: 'follow',
       headers: { Accept: 'application/json,text/plain,*/*' },
@@ -1200,10 +1220,10 @@ function musicRequest(action, params, signal) {
     if (!list.length && !base) throw Error('No catalogue')
     return { ...base, tracks: rankTracks(list, q), more: !!base?.more }
   }
-  async function kgChart(tab) {
+  async function kgChart(tab, page) {
     const rank = { hot: 8888, new: 23784, rising: 6666 }[tab]
     if (!Number.isInteger(rank)) throw new MusicError('榜单不存在')
-    const r = await fetch('https://www.kugou.com/yy/rank/home/1-' + rank + '.html', {
+    const r = await fetch('https://www.kugou.com/yy/rank/home/' + page + '-' + rank + '.html', {
       signal: deadline(5200),
       redirect: 'error',
     })
@@ -1212,7 +1232,7 @@ function musicRequest(action, params, signal) {
     if (!raw) throw Error('No chart data')
     const list = JSON.parse(raw).map(kgSong).filter(Boolean)
     if (!list.length) throw Error('No chart entries')
-    return { name: clean(body.match(/<title>([^_<]+)/i)?.[1]), tracks: list }
+    return { more: list.length > 0, name: clean(body.match(/<title>([^_<]+)/i)?.[1]), tracks: list }
   }
   function unpack(payload) {
     const d = payload?.data ?? payload?.result ?? payload
@@ -1236,7 +1256,12 @@ function musicRequest(action, params, signal) {
     }
   }
   async function detail(source, query) {
-    const body = await luoText(endpoints[source], { ...query, yz: 'standard' }, 12500)
+    const p = new URLSearchParams(params)
+    const allowed = source === 'netease' ? ['hires','jymaster','jyeffect','sky','dolby','lossless','exhigh','higher','standard']
+      : source === 'qq' ? ['hq','master','hires','sq','standard'] : ['standard']
+    const chosen = p.get('source') === source ? p.get('yz') : null
+    const yz = allowed.includes(chosen) ? chosen : allowed[0]
+    const body = await luoText(endpoints[source], { ...query, yz }, 12500)
     const d = songInfo(unpack(JSON.parse(body)))
     if (d?.name || d?.play_url || d?.playUrl || d?.url) return d
     return null
@@ -1376,6 +1401,7 @@ function musicRequest(action, params, signal) {
       if (media) return media
     }
     if (signal?.aborted) throw signal.reason
+    if (p.get('download') === '1') throw new MusicError('该音质暂不可用',422)
     // Only search the other two specified catalogues for an exact title, artist and compatible length.
     if (p.get('title') && p.get('artist')) {
       const other = Object.keys(endpoints).filter((s) => s !== source)
@@ -1428,7 +1454,7 @@ function musicRequest(action, params, signal) {
     return { type, text }
   }
   async function duck() {
-    const raw = await luoText('sjcy', {}, 18000)
+    const raw = await luoText('sjcy', { _: Date.now() + '-' + Math.random().toString(36).slice(2) }, 18000)
     let root
     try {
       root = JSON.parse(raw)
@@ -1659,6 +1685,19 @@ async function service(request, env, url) {
     if (url.search.length > 6400)
       return Response.json({ error: '请求内容过长' }, { status: 400, headers: common })
     const action = url.searchParams.get('action')
+    if (action === 'art') {
+      const target = new URL(url.searchParams.get('u'))
+      if (target.protocol!=='https:' || target.port || target.username || target.password ||
+          !/^(?:p[0-9]+\.music\.126\.net|y\.gtimg\.cn)$/.test(target.hostname))
+        return new Response(null,{status:400,headers:common})
+      const r = await fetch(target,{redirect:'error',signal:deadline(5000)})
+      const type = r.headers.get('content-type')?.split(';')[0]
+      if (!r.ok || !['image/jpeg','image/png'].includes(type) || Number(r.headers.get('content-length'))>4000000) {
+        await r.body?.cancel()
+        return new Response(null,{status:422,headers:common})
+      }
+      return new Response(r.body,{headers:{...common,'Content-Type':type}})
+    }
     const result = await musicRequest(
       action,
       url.searchParams,
