@@ -1434,6 +1434,7 @@ function musicRequest(action, params, signal, preview) {
       if (media) return media
     }
     if (signal?.aborted) throw signal.reason
+    if (p.get('radar') === '1') throw new MusicError('这首雷达推荐暂时没有可用音源', 422)
     if (p.get('download') === '1') throw new MusicError('该音质暂不可用',422)
     // Only search the other two specified catalogues for an exact title, artist and compatible length.
     if (p.get('title') && p.get('artist')) {
@@ -1462,21 +1463,32 @@ function musicRequest(action, params, signal, preview) {
     return { lrc: alt?.lrc || '', translation: '' }
   }
   async function radar() {
-    const payload = JSON.parse(await luoText('wyrgb', {}, 18000))
-    const d = songInfo(unpack(payload))
-    if (Number(payload.code) !== 200 || !d?.name || !numberId.test(String(d.id))) throw new MusicError('雷达没有返回歌曲，请换一首', 502)
-    const track = {
-      source: 'netease',
-      id: String(d.id),
-      title: d.name,
-      artist: d.singer,
-      album: clean(d.album?.name || d.album),
-      duration: durationSeconds(d),
-      cover: https(d.cover_url, hostsBySource.netease),
+    // The recommendation and its temporary stream can fail independently.
+    try {
+      const raw = await luoText('wyrgb', { _: Date.now() }, 8500)
+      const payload = JSON.parse(raw)
+      const item = unpack(payload)
+      const d = songInfo(item?.track || item)
+      const id = String(d?.id || d?.songid || d?.songId || '')
+      if ((payload.code != null && Number(payload.code) !== 200) || !d?.name ||
+          !numberId.test(id) || (d.source && d.source !== 'netease')) {
+        throw new MusicError('雷达返回的歌曲信息不完整', 502)
+      }
+      const track = {
+        source: 'netease', id, title: d.name, artist: d.singer,
+        album: clean(d.album?.name || d.album),
+        duration: durationSeconds(d),
+        cover: https(d.cover_url, hostsBySource.netease),
+      }
+      const media = luoMedia(d, 'netease') ||
+        (item?.track && luoMedia({ ...item, url: item.urls?.[0] || item.url }, 'netease'))
+      return media ? { track, ...media } : { track, urls: [] }
+    } catch (error) {
+      if (signal?.aborted) throw error
+      const pool = selection.filter(t => t.source === 'netease' && numberId.test(t.id))
+      if (!pool.length) throw error
+      return { track: pool[Math.floor(Math.random() * pool.length)], urls: [], curated: true }
     }
-    const media = luoMedia(d, 'netease')
-    if (!media) throw new MusicError('雷达返回歌曲但没有可用音频地址', 502)
-    return { track, ...media }
   }
   async function quote(type) {
     if (['安慰', '爱情', '伤感'].includes(type)) type += '语录'
