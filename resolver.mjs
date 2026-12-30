@@ -1127,18 +1127,29 @@ function musicRequest(action, params, signal, preview) {
     })
   }
   async function qqSearch(q, page) {
+    // Continue with the same QQ endpoint that supplied the first page.
+    if (page > 1 && params.get('catalog') === 'qq') {
+      const next = await search('qq', q, page)
+      return { ...next, tracks: rankTracks(next.tracks, q), catalog: 'qq' }
+    }
     if (page > 2) return { tracks: [], more: false }
     const start = (page - 1) * 30
     const d = await luoList('qq', q, 50).catch(() => null)
-    const rows =
-      d?.list.filter((t) => songMid.test(t.id) && t.position > start && t.position <= start + 30) || []
+    const valid = d?.list.filter(t => songMid.test(t.id)) || []
+    const rows = valid.filter(t => t.position > start && t.position <= start + 30)
+    if (page === 1 && !rows.length) rows.push(...valid)
     if (!rows.length) {
       if (page > 1 && !d) throw new MusicError('QQ 音乐暂时无法加载下一页', 502)
       if (page > 1) return { tracks: [], more: false }
       const fallback = await search('qq', q, 1)
-      return { ...fallback, tracks: rankTracks(fallback.tracks, q), more: false }
+      return { ...fallback, tracks: rankTracks(fallback.tracks, q), catalog: 'qq' }
     }
-    preview?.(rankTracks(rows, q))
+    const initial = rankTracks(rows, q)
+    preview?.(initial)
+    // A sparse first batch can contain only the first two matching MIDs.
+    // Include matches beyond position 30 and supplement from QQ only.
+    const sparse = page === 1 && initial.length < 6
+    const supplement = sparse ? search('qq', q, 1).catch(() => null) : null
     const detail = new Map(),
       chunks = []
     for (let n = 0; n < rows.length; n += 10) chunks.push(rows.slice(n, n + 10))
@@ -1156,12 +1167,17 @@ function musicRequest(action, params, signal, preview) {
         if (t) detail.set(t.id, t)
       }
     })
+    const extra = await supplement
+    const enriched = rows.map(t => {
+      const full = detail.get(t.id)
+      return full && matches(full, q) ? { ...t, ...full } : t
+    })
+    if (sparse) enriched.push(...valid.filter(t => t.position > 30))
+    if (extra) enriched.push(...extra.tracks)
     return {
-      tracks: rankTracks(
-        rows.map((t) => ({ ...t, ...detail.get(t.id) })),
-        q,
-      ),
-      more: page === 1 && d.total > 30 && d.count >= 30,
+      tracks: rankTracks(enriched, q),
+      more: sparse ? !!extra?.more : page === 1 && rows.length < valid.length && valid.some(t => t.position > 30),
+      ...(extra ? { catalog: 'qq', limited: extra.limited } : {}),
     }
   }
   function kgSong(s) {
