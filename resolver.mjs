@@ -386,7 +386,7 @@ function localTracks(source) {
 }
 
 // Keep each request's cancellation signal isolated even during concurrent multi-platform searches.
-function musicRequest(action, params, signal) {
+function musicRequest(action, params, signal, preview) {
   const fetch = (url, options = {}) => {
     const signals = [signal, options.signal].filter(Boolean)
     return globalThis.fetch(url, {
@@ -1138,6 +1138,7 @@ function musicRequest(action, params, signal) {
       const fallback = await search('qq', q, 1)
       return { ...fallback, tracks: rankTracks(fallback.tracks, q), more: false }
     }
+    preview?.(rankTracks(rows, q))
     const detail = new Map(),
       chunks = []
     for (let n = 0; n < rows.length; n += 10) chunks.push(rows.slice(n, n + 10))
@@ -1183,6 +1184,15 @@ function musicRequest(action, params, signal) {
     if (source === 'qq') return qqSearch(q, page)
     const kg = source === 'kugou',
       limit = 30
+    let sent = false
+    function firstMatches(items) {
+      if (!preview || sent || !items?.length) return
+      const tracks = rankTracks(items, q)
+      if (tracks.length) {
+        sent = true
+        preview(tracks)
+      }
+    }
     const [base, extra] = await Promise.all([
       (kg
         ? requestJSON(
@@ -1195,8 +1205,15 @@ function musicRequest(action, params, signal) {
             more: d.data.lists.length >= limit && page * limit < Number(d.data.total),
           }))
         : search(source, q, page)
-      ).catch(() => null),
-      page === 1 && endpoints[source] ? luoList(source, q).catch(() => null) : null,
+      ).then(result => {
+        firstMatches(result.tracks)
+        return result
+      }).catch(() => null),
+      page === 1 && endpoints[source] ? luoList(source, q).then(result => {
+        const rows = result.list.filter(t => kg ? kgId.test(t.id) : numberId.test(t.id))
+        firstMatches(kg ? rows.map(t => ({ ...t, id: t.id.toUpperCase() })) : rows)
+        return result
+      }).catch(() => null) : null,
     ])
     const list = annotate(base?.tracks || [], extra)
     const covered = new Set(list.map(label))
@@ -1697,6 +1714,29 @@ async function service(request, env, url) {
         return new Response(null,{status:422,headers:common})
       }
       return new Response(r.body,{headers:{...common,'Content-Type':type}})
+    }
+    // Opt in only for interactive searches. Existing JSON clients keep their response format.
+    if (action === 'search' && request.method === 'GET' && url.searchParams.get('progress') === '1') {
+      const stop = new AbortController()
+      const signal = combineSignals([request.signal, stop.signal, deadline(41000)])
+      const encoder = new TextEncoder()
+      const body = new ReadableStream({
+        async start(controller) {
+          const send = value => {
+            if (!stop.signal.aborted) controller.enqueue(encoder.encode(JSON.stringify(value) + '\n'))
+          }
+          try {
+            const result = await musicRequest(action, url.searchParams, signal, tracks => send({ preview: tracks }))
+            send(result)
+          } catch (e) {
+            send({ error: e.status ? e.message : '搜索暂时不可用，请重试' })
+          } finally {
+            if (!stop.signal.aborted) controller.close()
+          }
+        },
+        cancel() { stop.abort() },
+      })
+      return new Response(body, { headers: { ...common, 'Content-Type': 'application/x-ndjson; charset=utf-8' } })
     }
     const result = await musicRequest(
       action,
