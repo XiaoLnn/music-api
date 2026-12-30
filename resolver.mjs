@@ -1350,6 +1350,8 @@ function musicRequest(action, params, signal, preview) {
       urls: [...new Set(urls)],
       quality: rate ? Math.round(rate > 2000 ? rate / 1000 : rate) + ' kbps' : clean(d.quality_name),
       preview: !!d.freeTrialInfo || d.isTrial === true || d.is_free_part === 1,
+      language: clean(d.language || d.lang || d.languageName).slice(0, 50),
+      translation: clean(d.tlyric?.lyric || d.tlyric || d.translation?.lyric || d.translation || d.trans).slice(0, 90000),
       lrc: clean(d.lyric?.lyric || d.lyric || d.lrc?.lyric || d.lrc).slice(0, 90000),
       duration: durationSeconds(d),
       cover: https(d.cover_url, hostsBySource[source]),
@@ -1460,7 +1462,7 @@ function musicRequest(action, params, signal, preview) {
       if (normal?.lrc || source === 'kuwo') return normal || { lrc: '' }
     }
     const alt = await resolveLuo(source, id, p).catch(() => null)
-    return { lrc: alt?.lrc || '', translation: '' }
+    return { lrc: alt?.lrc || '', translation: alt?.translation || '', language: alt?.language }
   }
   async function radar() {
     // The recommendation and its temporary stream can fail independently.
