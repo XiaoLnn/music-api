@@ -89,7 +89,7 @@ async function route(req, signal) {
   const cors = origin ? {'Access-Control-Allow-Origin':origin, Vary:'Origin'} : {}
   const method = req.method
   if (url.pathname === '/' && method === 'GET')
-    return Response.json({name:'Nie Music API', platform:'Alibaba Cloud FC', status:'running'})
+    return Response.json({name:'Nie Music API', platform:'Alibaba Cloud FC', status:'running', version:'v3'})
   const forwarded = req.headers['x-forwarded-for']?.split(',').at(-1).trim()
   const ip = isIP(forwarded) ? forwarded : req.socket.remoteAddress
   const media = url.pathname === '/api/media'
